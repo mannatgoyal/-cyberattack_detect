@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Data
+data/raw/*.csv
+data/processed/*.csv
+*.pcap_ISCX.csv
+
+# Models (Optional: keep if small, ignore if >100MB)
+# models/*.pkl
+# models/*.pth
+
+# Environment
+.env
+.venv
+env/
+venv/
