@@ -19,7 +19,7 @@ def train_model(X_train, y_train, model_type='xgb'):
     if model_type == 'rf':
         model = RandomForestClassifier(n_estimators=100, random_state=42, n_jobs=-1)
     elif model_type == 'xgb':
-        model = XGBClassifier(use_label_encoder=False, eval_metric='logloss', random_state=42)
+        model = XGBClassifier(eval_metric='logloss', random_state=42)
     else:
         raise ValueError("Invalid model_type. Choose 'rf' or 'xgb'.")
         
@@ -68,7 +68,7 @@ if __name__ == "__main__":
     if not os.path.exists(models_dir):
         os.makedirs(models_dir)
         
-    X_train, X_test, y_train, y_test = get_train_test_data(data_dir)
+    X_train, X_test, y_train, y_test = get_train_test_data(data_dir, models_dir=models_dir)
     
     if X_train is not None:
         model = train_model(X_train, y_train, model_type='xgb')

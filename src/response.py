@@ -2,93 +2,115 @@ import numpy as np
 import gymnasium as gym
 from gymnasium import spaces
 import random
-import pickle
 import os
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from collections import deque
 
 class CyberAttackEnv(gym.Env):
     """
-    Custom Environment that follows gym interface.
+    Custom Environment representing a simplified host security state.
+    Actions affect the host's health, making it a true MDP.
     """
     def __init__(self, data_samples):
         super(CyberAttackEnv, self).__init__()
         
-        self.data_samples = data_samples
+        self.data_samples = data_samples.reset_index(drop=True)
         self.current_step = 0
         self.max_steps = len(data_samples)
+        self.host_health = 1.0
         
         # Action space: 0: Allow, 1: Block, 2: Alert, 3: Isolate
         self.action_space = spaces.Discrete(4)
         
-        # Observation space: The features of the network traffic
-        # Assuming normalized features between 0 and 1
-        n_features = data_samples.shape[1] - 1 # Exclude label
-        self.observation_space = spaces.Box(low=0, high=1, shape=(n_features,), dtype=np.float32)
+        # Observation space: features + host_health
+        n_features = data_samples.shape[1] - 1  # Exclude label
+        self.observation_space = spaces.Box(
+            low=0.0, high=1.0, shape=(n_features + 1,), dtype=np.float32
+        )
         
-    def reset(self):
+    def reset(self, seed=None, options=None):
+        super().reset(seed=seed)
         self.current_step = 0
-        return self._next_observation()
+        self.host_health = 1.0
+        return self._get_obs(), {}
     
-    def _next_observation(self):
-        obs = self.data_samples.iloc[self.current_step].drop('Label').values
+    def _get_obs(self):
+        obs_packet = self.data_samples.iloc[self.current_step].drop('Label').values
+        obs = np.append(obs_packet, self.host_health).astype(np.float32)
         return obs
     
     def step(self, action):
-        # Get ground truth
         label = self.data_samples.iloc[self.current_step]['Label']
-        # 0 is Benign, 1 is Attack (simplified for now)
-        is_attack = (label != 0) 
+        is_attack = (label != 0)
         
-        reward = 0
-        done = False
+        reward = 0.0
+        terminated = False
+        truncated = False
         
-        # Reward structure
-        if action == 0: # Allow
+        # Host Health Transition and Reward Design
+        if action == 0:  # Allow
             if not is_attack:
-                reward = 1 # Correctly allowed normal traffic
+                reward = 1.0  # Correctly allowed normal traffic
             else:
-                reward = -10 # Allowed an attack!
-        elif action == 1: # Block
+                reward = -10.0  # Permitted an attack!
+                self.host_health = max(0.0, self.host_health - 0.2)
+        elif action == 1:  # Block
             if is_attack:
-                reward = 5 # Correctly blocked attack
+                reward = 5.0  # Blocked attack
             else:
-                reward = -5 # Blocked normal traffic (False Positive)
-        elif action == 2: # Alert
+                reward = -5.0  # Blocked normal traffic (False Positive)
+        elif action == 2:  # Alert
             if is_attack:
-                reward = 2 # Alerted on attack
+                reward = 2.0  # Flagged attack
             else:
-                reward = -1 # False alarm
-        elif action == 3: # Isolate
+                reward = -1.0  # False alarm
+        elif action == 3:  # Isolate
             if is_attack:
-                reward = 5 # Isolated attack
+                reward = 5.0  # Isolated threat
             else:
-                reward = -10 # Isolated normal machine (High disruption)
-                
+                reward = -10.0  # Isolated normal user (Severe business interruption)
+            # Isolation shuts down the compromised interfaces and restores health
+            self.host_health = 1.0
+            
+        # Check termination condition
+        if self.host_health <= 0.0:
+            terminated = True
+            
         self.current_step += 1
         if self.current_step >= self.max_steps:
-            done = True
-            obs = np.zeros(self.observation_space.shape) # Dummy obs
-        else:
-            obs = self._next_observation()
+            terminated = True
             
-        return obs, reward, done, {}
+        if terminated:
+            obs = np.zeros(self.observation_space.shape, dtype=np.float32)
+        else:
+            obs = self._get_obs()
+            
+        return obs, reward, terminated, truncated, {}
 
-class QLearningAgent:
-    def __init__(self, action_space_size, learning_rate=0.1, discount_factor=0.95, epsilon=1.0, epsilon_decay=0.995, min_epsilon=0.01):
-        self.q_table = {} # Using dictionary for state-action pairs since state is continuous (will discretize or use approx)
-        # For simplicity with continuous state, we might need a different approach or simple discretization.
-        # Given the complexity, let's use a simplified state representation or a Deep Q Network.
-        # But for this "simple" start, let's try a very basic approximation or just random for now if state is too complex.
-        # Actually, let's switch to a simple Table-based Q-learning by hashing the state or using a Neural Network (DQN).
-        # To keep it simple and dependency-light, let's use a simple heuristic or a very basic linear approximation.
+class ReplayBuffer:
+    """
+    Standard Experience Replay Buffer to break temporal correlation.
+    """
+    def __init__(self, capacity=10000):
+        self.buffer = deque(maxlen=capacity)
         
-        # Let's use a dictionary but we need to discretize the state.
-        # Since features are many, exact Q-table is impossible.
-        # Let's implement a simple DQN using PyTorch as it's in requirements.
-        pass
-
-import torch
-import torch.nn as nn
-import torch.optim as optim
+    def push(self, state, action, reward, next_state, done):
+        self.buffer.append((state, action, reward, next_state, done))
+        
+    def sample(self, batch_size):
+        state, action, reward, next_state, done = zip(*random.sample(self.buffer, batch_size))
+        return (
+            np.array(state, dtype=np.float32),
+            np.array(action, dtype=np.int64),
+            np.array(reward, dtype=np.float32),
+            np.array(next_state, dtype=np.float32),
+            np.array(done, dtype=np.float32)
+        )
+        
+    def __len__(self):
+        return len(self.buffer)
 
 class DQN(nn.Module):
     def __init__(self, input_dim, output_dim):
@@ -103,68 +125,98 @@ class DQN(nn.Module):
         return self.fc3(x)
 
 class DQNAgent:
-    def __init__(self, state_dim, action_dim, lr=0.001, gamma=0.99, epsilon=1.0, epsilon_decay=0.995, min_epsilon=0.01):
+    """
+    DQN Agent with Target Network and Replay Buffer.
+    """
+    def __init__(self, state_dim, action_dim, lr=0.001, gamma=0.99, epsilon=1.0, epsilon_decay=0.995, min_epsilon=0.01, batch_size=64):
         self.state_dim = state_dim
         self.action_dim = action_dim
         self.gamma = gamma
         self.epsilon = epsilon
         self.epsilon_decay = epsilon_decay
         self.min_epsilon = min_epsilon
+        self.batch_size = batch_size
         
         self.model = DQN(state_dim, action_dim)
+        self.target_model = DQN(state_dim, action_dim)
+        self.target_model.load_state_dict(self.model.state_dict())
+        self.target_model.eval()
+        
         self.optimizer = optim.Adam(self.model.parameters(), lr=lr)
         self.criterion = nn.MSELoss()
+        
+        self.memory = ReplayBuffer(capacity=10000)
+        self.steps_done = 0
+        self.update_target_every = 200
         
     def act(self, state):
         if np.random.rand() <= self.epsilon:
             return random.randrange(self.action_dim)
-        state = torch.FloatTensor(state).unsqueeze(0)
-        q_values = self.model(state)
+        state_t = torch.FloatTensor(state).unsqueeze(0)
+        with torch.no_grad():
+            q_values = self.model(state_t)
         return torch.argmax(q_values).item()
     
-    def train(self, state, action, reward, next_state, done):
-        state = torch.FloatTensor(state).unsqueeze(0)
-        next_state = torch.FloatTensor(next_state).unsqueeze(0)
-        action = torch.LongTensor([action])
-        reward = torch.FloatTensor([reward])
-        done = torch.FloatTensor([done])
+    def remember(self, state, action, reward, next_state, done):
+        self.memory.push(state, action, reward, next_state, done)
         
-        q_values = self.model(state)
-        next_q_values = self.model(next_state)
+    def replay(self):
+        if len(self.memory) < self.batch_size:
+            return
+            
+        states, actions, rewards, next_states, dones = self.memory.sample(self.batch_size)
         
-        q_value = q_values.gather(1, action.unsqueeze(1)).squeeze(1)
-        next_q_value = next_q_values.max(1)[0]
-        expected_q_value = reward + self.gamma * next_q_value * (1 - done)
+        states_t = torch.FloatTensor(states)
+        actions_t = torch.LongTensor(actions).unsqueeze(1)
+        rewards_t = torch.FloatTensor(rewards)
+        next_states_t = torch.FloatTensor(next_states)
+        dones_t = torch.FloatTensor(dones)
         
-        loss = self.criterion(q_value, expected_q_value.detach())
+        # Predict Q values
+        q_values = self.model(states_t).gather(1, actions_t).squeeze(1)
+        
+        # Calculate target Q values using target network
+        with torch.no_grad():
+            next_q_values = self.target_model(next_states_t).max(1)[0]
+            expected_q_values = rewards_t + self.gamma * next_q_values * (1.0 - dones_t)
+            
+        loss = self.criterion(q_values, expected_q_values)
         
         self.optimizer.zero_grad()
         loss.backward()
         self.optimizer.step()
         
+        self.steps_done += 1
+        if self.steps_done % self.update_target_every == 0:
+            self.target_model.load_state_dict(self.model.state_dict())
+            
         if self.epsilon > self.min_epsilon:
             self.epsilon *= self.epsilon_decay
 
-def train_rl_agent(data_samples, episodes=10):
+def train_rl_agent(data_samples, episodes=10, batch_size=64):
     env = CyberAttackEnv(data_samples)
     state_dim = env.observation_space.shape[0]
     action_dim = env.action_space.n
-    agent = DQNAgent(state_dim, action_dim)
+    agent = DQNAgent(state_dim, action_dim, batch_size=batch_size)
     
-    print("Training RL Agent...")
+    print(f"Training DQN Agent on {len(data_samples)} samples...")
     for e in range(episodes):
-        state = env.reset()
-        total_reward = 0
+        state, _ = env.reset()
+        total_reward = 0.0
         done = False
         
         while not done:
             action = agent.act(state)
-            next_state, reward, done, _ = env.step(action)
-            agent.train(state, action, reward, next_state, done)
+            next_state, reward, terminated, truncated, _ = env.step(action)
+            done = terminated or truncated
+            
+            agent.remember(state, action, reward, next_state, done)
+            agent.replay()
+            
             state = next_state
             total_reward += reward
             
-        print(f"Episode {e+1}/{episodes}, Total Reward: {total_reward}, Epsilon: {agent.epsilon:.4f}")
+        print(f"Episode {e+1}/{episodes}, Total Reward: {total_reward:.2f}, Epsilon: {agent.epsilon:.4f}")
         
     return agent
 
@@ -176,18 +228,19 @@ if __name__ == "__main__":
     data_dir = os.path.join(os.path.dirname(__file__), '../data/raw')
     models_dir = os.path.join(os.path.dirname(__file__), '../models')
     
-    # Use a small subset for RL training to be fast
-    X_train, _, y_train, _ = get_train_test_data(data_dir)
+    if not os.path.exists(models_dir):
+        os.makedirs(models_dir)
+        
+    X_train, _, y_train, _ = get_train_test_data(data_dir, models_dir=models_dir)
     
     if X_train is not None:
-        # Combine for environment
         train_data = X_train.copy()
         train_data['Label'] = y_train
-        # Take a small sample
-        sample_data = train_data.sample(n=min(1000, len(train_data)), random_state=42)
+        # Sample subset for training speed
+        sample_data = train_data.sample(n=min(2000, len(train_data)), random_state=42)
         
-        agent = train_rl_agent(sample_data, episodes=5)
+        agent = train_rl_agent(sample_data, episodes=10)
         
-        # Save agent
+        # Save agent state weights
         torch.save(agent.model.state_dict(), os.path.join(models_dir, 'dqn_model.pth'))
-        print("RL Agent saved.")
+        print("DQN Response Agent weights saved successfully.")
